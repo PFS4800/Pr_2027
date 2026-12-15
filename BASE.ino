@@ -153,7 +153,7 @@ void loop() {
             digitalWrite(rl4, HIGH);
             while(usb2 == LOW){
               
-              delay(400);
+              delay(4000000); // Зарядка 1 час 6 минут и 40 секунд
              
               }
             
