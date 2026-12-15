@@ -3,23 +3,24 @@ import serial
 from datetime import datetime
 import RPi.GPIO as GPIO
 import ms5837
-from ina219 import INA219
+from ina226 import INA226
 from w1thermsensor import W1ThermSensor
 
-# --- НАСТРОЙКИ ПИНОВ, ПОРТОВ И ПОРОГОВ ---
-WATER_SENSOR_PIN = 17
-CHARGED_SIGNAL_PIN = 27         # Пин постоянного сигнала при полной зарядке
+# --- ТОЧНЫЕ ПИНЫ И ПОРТЫ ПО ЭЛЕКТРИЧЕСКОЙ СХЕМЕ ---
+WATER_SENSOR_PIN = 17           # Физический пин 11 (GPIO 17) -> Датчик протечки U4
+CHARGED_SIGNAL_PIN = 16         # Физический пин 36 (GPIO 16) -> Реле U9 (IN)
 
-SONAR_PORT = '/dev/ttyUSB0'     # Порт эхолота (9600 бод)
-FC_UART_PORT = '/dev/serial0'   # Порт связи с полетным контроллером (GPIO 14 TX / 15 RX, 115200 бод)
+FC_UART_PORT = '/dev/serial0'   # Физические пины 8, 10 (GPIO 14/15) -> Пионер U9 (115200 бод)
+SONAR_PORT = '/dev/ttyAMA1'     # Физические пины 27, 28 (GPIO 0/1, UART2) -> Эхолот U2 (9600 бод)
 
+# --- ПОРОГИ АККУМУЛЯТОРА И РАСПИСАНИЕ ---
 LOW_BATTERY_V = 10.8            # Порог разряда (Вольт)
-LOW_BATTERY_CONFIRM_SEC = 3.0   # Защита от кратковременной просадки (сек)
+LOW_BATTERY_CONFIRM_SEC = 3.0   # Защита от ложной просадки при старте винтов (сек)
 FULL_BATTERY_V = 12.6           # Напряжение полного заряда (Вольт)
 CHARGE_END_CURRENT_MA = 150.0   # Ток окончания зарядки (мА)
 
-DAY_START_HOUR = 8              # Начало дня (08:00)
-DAY_END_HOUR = 20               # Конец дня (20:00)
+DAY_START_HOUR = 8              # Начало дневной работы (08:00)
+DAY_END_HOUR = 20               # Конец дневной работы (20:00)
 
 MISSION_FILE = "mission.txt"
 LOG_FILE = "status_log.txt"
@@ -29,12 +30,18 @@ GPIO.setmode(GPIO.BCM)
 GPIO.setup(WATER_SENSOR_PIN, GPIO.IN)
 GPIO.setup(CHARGED_SIGNAL_PIN, GPIO.OUT, initial=GPIO.LOW)
 
-# --- ИНИЦИАЛИЗАЦИЯ UART ПОЛЕТНОГО КОНТРОЛЛЕРА ---
+# --- ИНИЦИАЛИЗАЦИЯ UART ---
 try:
     fc_uart = serial.Serial(FC_UART_PORT, baudrate=115200, timeout=0.1)
 except Exception as e:
-    print(f"Критическая ошибка: нет связи с полетным контроллером ({FC_UART_PORT}): {e}")
+    print(f"Ошибка связи с Пионером ({FC_UART_PORT}): {e}")
     fc_uart = None
+
+try:
+    sonar_uart = serial.Serial(SONAR_PORT, baudrate=9600, timeout=0.2)
+except Exception as e:
+    print(f"Ошибка UART эхолота ({SONAR_PORT}): {e}")
+    sonar_uart = None
 
 # --- БЕЗОПАСНАЯ ИНИЦИАЛИЗАЦИЯ ДАТЧИКОВ ---
 try:
@@ -43,44 +50,37 @@ try:
         pressure_sensor = None
     else:
         pressure_sensor.setFluidDensity(ms5837.DENSITY_SALTWATER)
-except Exception:
+except Exception as e:
+    print(f"Ошибка MS5837: {e}")
     pressure_sensor = None
 
 try:
-    ina = INA219(shunt_ohms=0.1)
+    ina = INA226(busnum=1, max_expected_amps=10, shunt_ohms=0.1)
     ina.configure()
-except Exception:
+except Exception as e:
+    print(f"Ошибка INA226: {e}")
     ina = None
 
 try:
     temp_sensor = W1ThermSensor()
-except Exception:
+except Exception as e:
+    print(f"Ошибка DS18B20: {e}")
     temp_sensor = None
 
-try:
-    sonar_uart = serial.Serial(SONAR_PORT, baudrate=9600, timeout=0.2)
-except Exception:
-    sonar_uart = None
-
-
-# --- ОТПРАВКА КОМАНД ПОЛЕТНОМУ КОНТРОЛЛЕРУ ---
+# --- ОТПРАВКА КОМАНД В ПИОНЕР ---
 last_sent_cmd = None
 
 def send_fc_command(cmd, force=False):
-    """Отправляет команду в Lua-скрипт контроллера с символом переноса строки."""
     global last_sent_cmd
     if not fc_uart:
         return
-    # Не спамим одинаковой командой каждую 0.1 сек, если не требуется принудительно
     if cmd != last_sent_cmd or force:
         try:
-            message = f"{cmd}\n".encode('utf-8')
-            fc_uart.write(message)
+            fc_uart.write(f"{cmd}\n".encode('utf-8'))
             last_sent_cmd = cmd
-            print(f"[UART -> FC] Отправлена команда: {cmd}")
+            print(f"[UART -> Pioner] Команда: {cmd}")
         except Exception as e:
             print(f"Ошибка отправки UART: {e}")
-
 
 # --- ОПРОС ДАТЧИКОВ ---
 def read_sonar():
@@ -100,7 +100,6 @@ def read_sonar():
     except Exception:
         pass
     return None
-
 
 def read_all_sensors():
     try:
@@ -144,10 +143,8 @@ def read_all_sensors():
         "sonar_m": sonar_m
     }
 
-
 # --- ПАРСИНГ ФАЙЛА АЛГОРИТМА ---
 def load_mission(filename):
-    """Читает строки вида: 09:30 | FORWARD | 15.0"""
     tasks = []
     valid_commands = {"FORWARD", "DIVE", "UP", "SURFACE", "RETURN_TO_BASE", "STOP"}
     try:
@@ -182,7 +179,6 @@ def load_mission(filename):
     tasks.sort(key=lambda x: x["start_minutes"])
     return tasks
 
-
 def log_hourly_status(state, sensors):
     try:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -192,7 +188,6 @@ def log_hourly_status(state, sensors):
         print(f"--> Ежечасный лог записан в {LOG_FILE}")
     except Exception as e:
         print(f"Ошибка записи лога: {e}")
-
 
 # --- ГЛАВНЫЙ ЦИКЛ ---
 if __name__ == "__main__":
@@ -223,12 +218,12 @@ if __name__ == "__main__":
             current = sensors["current_ma"]
             leak = sensors["leak"]
 
-            # 1. Ежечасное логирование
+            # 1. Ежечасное логирование состояния
             if now.hour != last_log_hour:
                 log_hourly_status(state, sensors)
                 last_log_hour = now.hour
 
-            # 2. АВАРИЙНЫЕ ПРОВЕРКИ (Протечка или низкий заряд)
+            # 2. Аварийные проверки (протечка или низкий заряд)
             if state not in ["RETURN_HOME", "CHARGING"]:
                 if leak:
                     print("АВАРИЯ: ПРОТЕЧКА! Отправляю команду RETURN_TO_BASE!")
@@ -250,12 +245,9 @@ if __name__ == "__main__":
                 else:
                     low_batt_timer = None
 
-            # 3. ОБРАБОТКА СОСТОЯНИЙ
+            # 3. Обработка текущего состояния
             if state == "RETURN_HOME":
-                # Поддерживаем команду возврата в контроллер
                 send_fc_command("RETURN_TO_BASE")
-                
-                # Если дрон пристыковался к зарядке (появился зарядный ток или выросло напряжение)
                 if voltage is not None and voltage > LOW_BATTERY_V + 0.5:
                     print("Обнаружено подключение к зарядной станции!")
                     send_fc_command("STOP", force=True)
@@ -265,7 +257,7 @@ if __name__ == "__main__":
                 send_fc_command("STOP")
                 if voltage is not None and current is not None:
                     if voltage >= FULL_BATTERY_V and abs(current) <= CHARGE_END_CURRENT_MA:
-                        print(f"Батарея заряжена ({voltage}V)! Подаю постоянный сигнал на GPIO {CHARGED_SIGNAL_PIN}.")
+                        print(f"Батарея заряжена ({voltage}V)! Включаю постоянный сигнал на GPIO {CHARGED_SIGNAL_PIN}.")
                         GPIO.output(CHARGED_SIGNAL_PIN, GPIO.HIGH)
                         state = "IDLE"
 
@@ -287,8 +279,8 @@ if __name__ == "__main__":
                         if elapsed < active_task["duration"]:
                             send_fc_command(active_task["cmd"])
                         else:
+                            print(f"Задача {active_task['cmd']} ({active_task['time_str']}) завершена.")
 Используйте код с осторожностью.
-print(f"Задача {active_task['cmd']} ({active_task['time_str']}) завершена.")
 send_fc_command("STOP", force=True)
 active_task["done"] = True
 active_task = None
