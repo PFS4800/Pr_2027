@@ -6,17 +6,17 @@ import ms5837
 from ina219 import INA219
 from w1thermsensor import W1ThermSensor
 
-# --- НАСТРОЙКИ ПИНОВ И ПОРОГОВ ---
+# --- НАСТРОЙКИ ПИНОВ, ПОРТОВ И ПОРОГОВ ---
 WATER_SENSOR_PIN = 17
-CHARGED_SIGNAL_PIN = 27         # Пин постоянного сигнала о полной зарядке
+CHARGED_SIGNAL_PIN = 27         # Пин постоянного сигнала при полной зарядке
 
-LOW_BATTERY_V = 10.8            # Порог разряда с запасом (Вольт)
-LOW_BATTERY_CONFIRM_SEC = 3.0   # Сколько секунд должен держаться низкий заряд (защита от просадок)
+SONAR_PORT = '/dev/ttyUSB0'     # Порт эхолота (9600 бод)
+FC_UART_PORT = '/dev/serial0'   # Порт связи с полетным контроллером (GPIO 14 TX / 15 RX, 115200 бод)
 
+LOW_BATTERY_V = 10.8            # Порог разряда (Вольт)
+LOW_BATTERY_CONFIRM_SEC = 3.0   # Защита от кратковременной просадки (сек)
 FULL_BATTERY_V = 12.6           # Напряжение полного заряда (Вольт)
-CHARGE_END_CURRENT_MA = 150.0   # Ток в мА, ниже которого зарядка считается завершенной
-
-REVERSE_TIME_MULT = 1.25        # Коэффициент времени на реверс (+25% к времени возврата)
+CHARGE_END_CURRENT_MA = 150.0   # Ток окончания зарядки (мА)
 
 DAY_START_HOUR = 8              # Начало дня (08:00)
 DAY_END_HOUR = 20               # Конец дня (20:00)
@@ -24,88 +24,65 @@ DAY_END_HOUR = 20               # Конец дня (20:00)
 MISSION_FILE = "mission.txt"
 LOG_FILE = "status_log.txt"
 
-# Пины реверсивных моторов
-MOTOR_PINS = {
-    1: {"pwm": 12, "in1": 5,  "in2": 6},
-    2: {"pwm": 13, "in1": 16, "in2": 20},
-    3: {"pwm": 18, "in1": 23, "in2": 24},
-    4: {"pwm": 19, "in1": 25, "in2": 8},
-}
-
-# --- ИНИЦИАЛИЗАЦИЯ GPIO И МОТОРОВ ---
+# --- ИНИЦИАЛИЗАЦИЯ GPIO ---
 GPIO.setmode(GPIO.BCM)
 GPIO.setup(WATER_SENSOR_PIN, GPIO.IN)
 GPIO.setup(CHARGED_SIGNAL_PIN, GPIO.OUT, initial=GPIO.LOW)
 
-motor_pwms = {}
-for m_id, pins in MOTOR_PINS.items():
-    GPIO.setup(pins["pwm"], GPIO.OUT)
-    GPIO.setup(pins["in1"], GPIO.OUT, initial=GPIO.LOW)
-    GPIO.setup(pins["in2"], GPIO.OUT, initial=GPIO.LOW)
-    pwm = GPIO.PWM(pins["pwm"], 1000)
-    pwm.start(0)
-    motor_pwms[m_id] = pwm
+# --- ИНИЦИАЛИЗАЦИЯ UART ПОЛЕТНОГО КОНТРОЛЛЕРА ---
+try:
+    fc_uart = serial.Serial(FC_UART_PORT, baudrate=115200, timeout=0.1)
+except Exception as e:
+    print(f"Критическая ошибка: нет связи с полетным контроллером ({FC_UART_PORT}): {e}")
+    fc_uart = None
 
 # --- БЕЗОПАСНАЯ ИНИЦИАЛИЗАЦИЯ ДАТЧИКОВ ---
 try:
     pressure_sensor = ms5837.MS5837_30BA()
     if not pressure_sensor.init():
-        print("Предупреждение: MS5837-30BA не инициализирован!")
         pressure_sensor = None
     else:
         pressure_sensor.setFluidDensity(ms5837.DENSITY_SALTWATER)
-except Exception as e:
-    print(f"Ошибка старта датчика давления: {e}")
+except Exception:
     pressure_sensor = None
 
 try:
     ina = INA219(shunt_ohms=0.1)
     ina.configure()
-except Exception as e:
-    print(f"Ошибка старта INA219: {e}")
+except Exception:
     ina = None
 
 try:
     temp_sensor = W1ThermSensor()
-except Exception as e:
-    print(f"Ошибка старта термометра DS18B20: {e}")
+except Exception:
     temp_sensor = None
 
 try:
-    sonar_uart = serial.Serial('/dev/ttyUSB0', baudrate=9600, timeout=0.2)
-except Exception as e:
-    print(f"Ошибка открытия порта эхолота: {e}")
+    sonar_uart = serial.Serial(SONAR_PORT, baudrate=9600, timeout=0.2)
+except Exception:
     sonar_uart = None
 
 
-# --- УПРАВЛЕНИЕ РЕВЕРСИВНЫМИ МОТОРАМИ ---
-def set_motor(motor_id, speed):
-    if motor_id not in MOTOR_PINS:
+# --- ОТПРАВКА КОМАНД ПОЛЕТНОМУ КОНТРОЛЛЕРУ ---
+last_sent_cmd = None
+
+def send_fc_command(cmd, force=False):
+    """Отправляет команду в Lua-скрипт контроллера с символом переноса строки."""
+    global last_sent_cmd
+    if not fc_uart:
         return
-    pins = MOTOR_PINS[motor_id]
-    pwm = motor_pwms[motor_id]
-    speed = max(-100, min(100, speed))
-
-    if speed > 0:
-        GPIO.output(pins["in1"], GPIO.HIGH)
-        GPIO.output(pins["in2"], GPIO.LOW)
-        pwm.ChangeDutyCycle(speed)
-    elif speed < 0:
-        GPIO.output(pins["in1"], GPIO.LOW)
-        GPIO.output(pins["in2"], GPIO.HIGH)
-        pwm.ChangeDutyCycle(abs(speed))
-    else:
-        GPIO.output(pins["in1"], GPIO.LOW)
-        GPIO.output(pins["in2"], GPIO.LOW)
-        pwm.ChangeDutyCycle(0)
+    # Не спамим одинаковой командой каждую 0.1 сек, если не требуется принудительно
+    if cmd != last_sent_cmd or force:
+        try:
+            message = f"{cmd}\n".encode('utf-8')
+            fc_uart.write(message)
+            last_sent_cmd = cmd
+            print(f"[UART -> FC] Отправлена команда: {cmd}")
+        except Exception as e:
+            print(f"Ошибка отправки UART: {e}")
 
 
-def stop_all_motors():
-    for m_id in MOTOR_PINS:
-        set_motor(m_id, 0)
-
-
-# --- ЗАЩИЩЕННЫЙ ОПРОС ДАТЧИКОВ ---
+# --- ОПРОС ДАТЧИКОВ ---
 def read_sonar():
     if not sonar_uart:
         return None
@@ -113,7 +90,6 @@ def read_sonar():
         sonar_uart.reset_input_buffer()
         sonar_uart.write(b'\x55')
         time.sleep(0.05)
-
         if sonar_uart.in_waiting >= 4:
             data = sonar_uart.read(4)
             if data[0] == 0xFF:
@@ -127,13 +103,11 @@ def read_sonar():
 
 
 def read_all_sensors():
-    # 1. Протечка
     try:
         leak = (GPIO.input(WATER_SENSOR_PIN) == GPIO.HIGH)
     except Exception:
         leak = False
 
-    # 2. Давление и глубина
     depth_m, pressure_mbar = None, None
     if pressure_sensor:
         try:
@@ -143,7 +117,6 @@ def read_all_sensors():
         except Exception:
             pass
 
-    # 3. Температура
     temp_c = None
     if temp_sensor:
         try:
@@ -151,7 +124,6 @@ def read_all_sensors():
         except Exception:
             pass
 
-    # 4. Ток и напряжение
     voltage_v, current_ma = None, None
     if ina:
         try:
@@ -160,7 +132,6 @@ def read_all_sensors():
         except Exception:
             pass
 
-    # 5. Эхолот
     sonar_m = read_sonar()
 
     return {
@@ -176,7 +147,9 @@ def read_all_sensors():
 
 # --- ПАРСИНГ ФАЙЛА АЛГОРИТМА ---
 def load_mission(filename):
+    """Читает строки вида: 09:30 | FORWARD | 15.0"""
     tasks = []
+    valid_commands = {"FORWARD", "DIVE", "UP", "SURFACE", "RETURN_TO_BASE", "STOP"}
     try:
         with open(filename, "r", encoding="utf-8") as f:
             for line_num, line in enumerate(f, 1):
@@ -184,31 +157,27 @@ def load_mission(filename):
                 if not line or line.startswith("#"):
                     continue
                 try:
-                    parts = line.replace("|", " ").split()
+                    parts = [p.strip() for p in line.split("|")]
                     start_time_str = parts[0]
+                    cmd = parts[1].upper()
+                    duration = float(parts[2])
+
+                    if cmd not in valid_commands:
+                        print(f"Строка {line_num}: неизвестная команда '{cmd}', пропущена.")
+                        continue
+
                     h, m = map(int, start_time_str.split(":"))
-                    start_minutes = h * 60 + m
-
-                    commands = []
-                    nums = parts[1:]
-                    for i in range(0, len(nums), 3):
-                        if i + 2 < len(nums):
-                            commands.append({
-                                "motor": int(nums[i]),
-                                "speed": float(nums[i + 1]),
-                                "duration": float(nums[i + 2])
-                            })
-
                     tasks.append({
                         "time_str": start_time_str,
-                        "start_minutes": start_minutes,
-                        "commands": commands,
+                        "start_minutes": h * 60 + m,
+                        "cmd": cmd,
+                        "duration": duration,
                         "done": False
                     })
                 except Exception as e:
-                    print(f"Ошибка в файле {filename} на строке {line_num} ('{line}'): {e}. Строка пропущена.")
+                    print(f"Ошибка в файле {filename} на строке {line_num}: {e}")
     except FileNotFoundError:
-        print(f"Внимание: файл {filename} не найден!")
+        print(f"Файл {filename} не найден!")
 
     tasks.sort(key=lambda x: x["start_minutes"])
     return tasks
@@ -225,38 +194,10 @@ def log_hourly_status(state, sensors):
         print(f"Ошибка записи лога: {e}")
 
 
-# --- ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ЗАПУСКА ВОЗВРАТА ДОМОЙ ---
-def trigger_return_home(reason, active_task, task_start_time, now_ts, history_log):
-    print(f"АВАРИЙНЫЙ ВОЗВРАТ НА БАЗУ! Причина: {reason}")
-    
-    # Если дрон был в середине шага — дописываем фактически пройденное время
-    if active_task is not None:
-        elapsed = now_ts - task_start_time
-        for cmd in active_task["commands"]:
-            actual_dur = min(elapsed, cmd["duration"])
-            if actual_dur > 0:
-                history_log.append((cmd["motor"], cmd["speed"], actual_dur))
-
-    stop_all_motors()
-    GPIO.output(CHARGED_SIGNAL_PIN, GPIO.LOW)
-
-    # Строим обратный маршрут с коэффициентом компенсации реверса
-    rth_queue = []
-    for m_id, spd, dur in reversed(history_log):
-        rth_queue.append({
-            "motor": m_id,
-            "speed": -spd,
-            "duration": dur * REVERSE_TIME_MULT
-        })
-    history_log.clear()
-    return rth_queue
-
-
 # --- ГЛАВНЫЙ ЦИКЛ ---
 if __name__ == "__main__":
     tasks = load_mission(MISSION_FILE)
     
-    # Пропускаем задачи, время которых уже прошло до момента включения
     now = datetime.now()
     current_minutes = now.hour * 60 + now.minute
     for t in tasks:
@@ -266,14 +207,10 @@ if __name__ == "__main__":
     state = "IDLE"              # IDLE, EXECUTING, RETURN_HOME, CHARGING, NIGHT_WAIT
     active_task = None
     task_start_time = 0.0
-    
-    history_log = []
-    rth_queue = []
-    rth_current_cmd = None
-    rth_cmd_start = 0.0
-
-    low_batt_timer = None       # Таймер подтверждения просадки напряжения
+    low_batt_timer = None
     last_log_hour = -1
+
+    send_fc_command("STOP", force=True)
 
     try:
         while True:
@@ -291,98 +228,88 @@ if __name__ == "__main__":
                 log_hourly_status(state, sensors)
                 last_log_hour = now.hour
 
-            # 2. ПРОВЕРКА АВАРИЙНЫХ СИТУАЦИЙ (если еще не возвращаемся и не на базе)
+            # 2. АВАРИЙНЫЕ ПРОВЕРКИ (Протечка или низкий заряд)
             if state not in ["RETURN_HOME", "CHARGING"]:
-                
-                # Авария 1: Протечка воды внутрь корпуса (срабатывает мгновенно!)
                 if leak:
-                    rth_queue = trigger_return_home("ПРОТЕЧКА КОРПУСА!", active_task, task_start_time, now_ts, history_log)
+                    print("АВАРИЯ: ПРОТЕЧКА! Отправляю команду RETURN_TO_BASE!")
+                    GPIO.output(CHARGED_SIGNAL_PIN, GPIO.LOW)
+                    send_fc_command("RETURN_TO_BASE", force=True)
                     active_task = None
-                    rth_current_cmd = None
                     state = "RETURN_HOME"
 
-                # Авария 2: Низкий заряд батареи (с фильтром от кратковременной просадки в 3 сек)
                 elif voltage is not None and voltage <= LOW_BATTERY_V:
                     if low_batt_timer is None:
                         low_batt_timer = now_ts
                     elif now_ts - low_batt_timer >= LOW_BATTERY_CONFIRM_SEC:
-                        rth_queue = trigger_return_home(f"Низкий заряд ({voltage}V)", active_task, task_start_time, now_ts, history_log)
+                        print(f"АВАРИЯ: Низкий заряд ({voltage}V)! Отправляю RETURN_TO_BASE!")
+                        GPIO.output(CHARGED_SIGNAL_PIN, GPIO.LOW)
+                        send_fc_command("RETURN_TO_BASE", force=True)
                         active_task = None
+                        low_batt_timer = None
+                        state = "RETURN_HOME"
+                else:
+                    low_batt_timer = None
+
+            # 3. ОБРАБОТКА СОСТОЯНИЙ
+            if state == "RETURN_HOME":
+                # Поддерживаем команду возврата в контроллер
+                send_fc_command("RETURN_TO_BASE")
+                
+                # Если дрон пристыковался к зарядке (появился зарядный ток или выросло напряжение)
+                if voltage is not None and voltage > LOW_BATTERY_V + 0.5:
+                    print("Обнаружено подключение к зарядной станции!")
+                    send_fc_command("STOP", force=True)
+                    state = "CHARGING"
+
+            elif state == "CHARGING":
+                send_fc_command("STOP")
+                if voltage is not None and current is not None:
+                    if voltage >= FULL_BATTERY_V and abs(current) <= CHARGE_END_CURRENT_MA:
+                        print(f"Батарея заряжена ({voltage}V)! Подаю постоянный сигнал на GPIO {CHARGED_SIGNAL_PIN}.")
+                        GPIO.output(CHARGED_SIGNAL_PIN, GPIO.HIGH)
+                        state = "IDLE"
+
+            else:
+                is_daytime = (DAY_START_HOUR <= now.hour < DAY_END_HOUR)
+
+                if not is_daytime:
+                    if state != "NIGHT_WAIT":
+                        print("Ночное время. Перевожу контроллер в STOP до утра.")
+                        send_fc_command("STOP", force=True)
+                        active_task = None
+                        state = "NIGHT_WAIT"
+                else:
+                    if state == "NIGHT_WAIT":
+                        state = "IDLE"
+
+                    if state == "EXECUTING" and active_task:
+                        elapsed = now_ts - task_start_time
+                        if elapsed < active_task["duration"]:
+                            send_fc_command(active_task["cmd"])
+                        else:
 Используйте код с осторожностью.
-rth_current_cmd = None
-low_batt_timer = None
-state = "RETURN_HOME"
-else:
-# Если напряжение восстановилось — сбрасываем таймер просадки
-low_batt_timer = None
-# 3. ОБРАБОТКА СОСТОЯНИЙ
-if state == "RETURN_HOME":
-if rth_current_cmd is None:
-if rth_queue:
-rth_current_cmd = rth_queue.pop(0)
-rth_cmd_start = now_ts
-set_motor(rth_current_cmd["motor"], rth_current_cmd["speed"])
-print(f"Возврат: мотор {rth_current_cmd['motor']}, реверс {rth_current_cmd['speed']}%, {rth_current_cmd['duration']:.1f}с")
-else:
-print("Возврат завершен. На базе, ожидаю зарядки.")
-stop_all_motors()
-state = "CHARGING"
-else:
-if now_ts - rth_cmd_start >= rth_current_cmd["duration"]:
-set_motor(rth_current_cmd["motor"], 0)
-rth_current_cmd = None
-elif state == "CHARGING":
-stop_all_motors()
-# Проверяем оба условия: напряжение достигло максимума И ток заряда упал до минимума
-if voltage is not None and current is not None:
-if voltage >= FULL_BATTERY_V and abs(current) <= CHARGE_END_CURRENT_MA:
-print(f"Аккумулятор полностью заряжен ({voltage}V, ток {current}mA)! Подаю постоянный сигнал на GPIO {CHARGED_SIGNAL_PIN}.")
-GPIO.output(CHARGED_SIGNAL_PIN, GPIO.HIGH)
-state = "IDLE"
-else:
-# Проверка дневного окна
-is_daytime = (DAY_START_HOUR <= now.hour < DAY_END_HOUR)
-if not is_daytime:
-if state != "NIGHT_WAIT":
-print("Наступила ночь. Приостанавливаю работу до утра.")
-stop_all_motors()
-active_task = None
-state = "NIGHT_WAIT"
-else:
-if state == "NIGHT_WAIT":
-state = "IDLE"
-if state == "EXECUTING" and active_task:
-elapsed = now_ts - task_start_time
-all_finished = True
-for cmd in active_task["commands"]:
-if elapsed < cmd["duration"]:
-set_motor(cmd["motor"], cmd["speed"])
-all_finished = False
-else:
-set_motor(cmd["motor"], 0)
-if all_finished:
-print(f"Задача на {active_task['time_str']} выполнена.")
-for cmd in active_task["commands"]:
-history_log.append((cmd["motor"], cmd["speed"], cmd["duration"]))
+print(f"Задача {active_task['cmd']} ({active_task['time_str']}) завершена.")
+send_fc_command("STOP", force=True)
 active_task["done"] = True
 active_task = None
 state = "IDLE"
 elif state == "IDLE":
 for t in tasks:
 if not t["done"] and current_minutes >= t["start_minutes"]:
-print(f"Время {t['time_str']}! Запускаю алгоритм.")
+print(f"Время {t['time_str']}! Запускаю команду {t['cmd']} на {t['duration']} сек.")
 GPIO.output(CHARGED_SIGNAL_PIN, GPIO.LOW)
 active_task = t
 task_start_time = now_ts
+send_fc_command(t["cmd"], force=True)
 state = "EXECUTING"
 break
 time.sleep(0.1)
 except KeyboardInterrupt:
-print("Остановка программы пользователем.")
+print("Остановка программы.")
 finally:
-stop_all_motors()
-for pwm in motor_pwms.values():
-pwm.stop()
+send_fc_command("STOP", force=True)
 GPIO.cleanup()
 if sonar_uart:
 sonar_uart.close()
+if fc_uart:
+fc_uart.close()
