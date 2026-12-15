@@ -18,24 +18,21 @@ local function stopMotors()
 end
 
 local function executeCommand(cmd)
+    cmd = cmd:gsub("%s+", "") -- Убираем пробелы и символ \r
     if cmd == "FORWARD" then
-        -- Плыть вперед с удержанием глубины
         ap.setMotor(M_LEFT,  1700)
         ap.setMotor(M_RIGHT, 1700)
         ap.setMotor(M_VERT1, PWM_STOP)
         ap.setMotor(M_VERT2, PWM_STOP)
     elseif cmd == "DIVE" then
-        -- Погружение (вертикальные винты тянут вниз)
         ap.setMotor(M_VERT1, 1300)
         ap.setMotor(M_VERT2, 1300)
     elseif cmd == "UP" or cmd == "SURFACE" then
-        -- Подъем / экстренное всплытие
         ap.setMotor(M_LEFT,  PWM_STOP)
         ap.setMotor(M_RIGHT, PWM_STOP)
         ap.setMotor(M_VERT1, 1800)
         ap.setMotor(M_VERT2, 1800)
     elseif cmd == "RETURN_TO_BASE" then
-        -- Разворот и ход на зарядную станцию
         ap.setMotor(M_LEFT,  1650)
         ap.setMotor(M_RIGHT, 1350)
     elseif cmd == "STOP" then
