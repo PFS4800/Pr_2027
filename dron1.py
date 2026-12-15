@@ -10,6 +10,10 @@ WATER_SENSOR_PIN = 17
 GPIO.setmode(GPIO.BCM)
 GPIO.setup(WATER_SENSOR_PIN, GPIO.IN)
 
+with open("data.txt", "r", encoding="utf-8") as file:
+    text = file.read()
+
+
 # Инициализация датчика давления и глубины MS5837-30BA 
 pressure_sensor = ms5837.MS5837_30BA()
 if not pressure_sensor.init():
@@ -74,6 +78,9 @@ def read_all_sensors():
 if __name__ == "__main__":
     try:
         while True:
+            if 
+            
+            
             sensors = read_all_sensors()
             print(sensors)
             time.sleep(0.5)
